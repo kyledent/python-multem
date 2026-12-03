@@ -24,6 +24,18 @@
 
 namespace multem {
 
+  /**
+   * A point that displaces the medium: a position (A, in the frame of the atoms given to the engine) and the
+   * volume it displaces (A^3). See set_solvent_volume.
+   */
+  struct VolumePoint {
+    double x;
+    double y;
+    double z;
+    double v;
+  };
+
+
   namespace detail {
    
     /**
@@ -1974,6 +1986,33 @@ namespace multem {
       return partial_volume_;
     }
 
+    /**
+     * Solvent displacement by volume. With sigma_A > 0 the medium (the random field) is added as
+     * p + r * (1 - f), where f is the fraction of each slice pixel occupied by the given points: each point's
+     * volume v, weighted by the fraction of a Gaussian of width sigma_A in z that lies in the slice, laid on the
+     * grid and smoothed laterally by the same Gaussian, per pixel area and slice thickness. f is not clipped,
+     * so the medium displaced is exactly the points' total volume (none, with no points: the medium
+     * is added unchanged). sigma_A <= 0 (the default) keeps the original rule, p + (p > 0 ? r/3 : r). The points are in the frame of the atoms given to the engine.
+     */
+    void set_solvent_volume(double sigma_A, std::vector<VolumePoint> points) {
+      std::sort(points.begin(), points.end(),
+                [](const VolumePoint &a, const VolumePoint &b) { return a.z < b.z; });
+      volume_sigma_ = sigma_A;
+      volume_points_ = std::move(points);
+    }
+
+    bool solvent_volume() const {
+      return volume_sigma_ > 0;
+    }
+
+    double solvent_volume_sigma() const {
+      return volume_sigma_;
+    }
+
+    const std::vector<VolumePoint> &volume_points() const {
+      return volume_points_;
+    }
+
   protected:
 
     Shape shape_;
@@ -2008,6 +2047,8 @@ namespace multem {
     }
     long long seed_ = -1;
     int partial_volume_ = 0;
+    double volume_sigma_ = 0;
+    std::vector<VolumePoint> volume_points_;
   };
 
 
@@ -2238,6 +2279,33 @@ namespace multem {
       return partial_volume_;
     }
 
+    /**
+     * Solvent displacement by volume. With sigma_A > 0 the medium (the random field) is added as
+     * p + r * (1 - f), where f is the fraction of each slice pixel occupied by the given points: each point's
+     * volume v, weighted by the fraction of a Gaussian of width sigma_A in z that lies in the slice, laid on the
+     * grid and smoothed laterally by the same Gaussian, per pixel area and slice thickness. f is not clipped,
+     * so the medium displaced is exactly the points' total volume (none, with no points: the medium
+     * is added unchanged). sigma_A <= 0 (the default) keeps the original rule, p + (p > 0 ? r/3 : r). The points are in the frame of the atoms given to the engine.
+     */
+    void set_solvent_volume(double sigma_A, std::vector<VolumePoint> points) {
+      std::sort(points.begin(), points.end(),
+                [](const VolumePoint &a, const VolumePoint &b) { return a.z < b.z; });
+      volume_sigma_ = sigma_A;
+      volume_points_ = std::move(points);
+    }
+
+    bool solvent_volume() const {
+      return volume_sigma_ > 0;
+    }
+
+    double solvent_volume_sigma() const {
+      return volume_sigma_;
+    }
+
+    const std::vector<VolumePoint> &volume_points() const {
+      return volume_points_;
+    }
+
   private:
     std::size_t xsize_;
     std::size_t ysize_;
@@ -2245,6 +2313,8 @@ namespace multem {
     std::vector<MaskerRegion> regions_;
     long long seed_ = -1;
     int partial_volume_ = 0;
+    double volume_sigma_ = 0;
+    std::vector<VolumePoint> volume_points_;
     bool has_slice_origin_ = false;
     double z_ref_ = 0;
     double dz_ = 1;

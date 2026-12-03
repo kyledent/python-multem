@@ -1087,6 +1087,25 @@ namespace pybind11 { namespace detail {
 
 }}
 
+
+namespace pybind11 { namespace detail {
+  // (x, y, z, volume) arrays -> the masker's volume points
+  inline std::vector<multem::VolumePoint> volume_points_from_arrays(
+      py::array_t<double, py::array::c_style | py::array::forcecast> x,
+      py::array_t<double, py::array::c_style | py::array::forcecast> y,
+      py::array_t<double, py::array::c_style | py::array::forcecast> z,
+      py::array_t<double, py::array::c_style | py::array::forcecast> v) {
+    auto n = x.size();
+    MULTEM_ASSERT(y.size() == n && z.size() == n && v.size() == n);
+    const double *px = x.data(), *py_ = y.data(), *pz = z.data(), *pv = v.data();
+    std::vector<multem::VolumePoint> pts(n);
+    for (py::ssize_t i = 0; i < n; ++i) {
+      pts[i] = multem::VolumePoint{px[i], py_[i], pz[i], pv[i]};
+    }
+    return pts;
+  }
+}}
+
 PYBIND11_MODULE(multem_ext, m)
 {
 
@@ -1373,6 +1392,17 @@ PYBIND11_MODULE(multem_ext, m)
          "Weight each slice pixel by the fraction of the slice inside the region (0, the default, keeps "
          "the 0/1 midpoint test). Spheres and cuboids are exact for any n > 0; cylinders use n sub-slice samples")
     .def("partial_volume", &multem::Masker::partial_volume)
+    .def("set_solvent_volume",
+         [](multem::Masker &self, double sigma_A, py::array_t<double> x, py::array_t<double> y,
+            py::array_t<double> z, py::array_t<double> volume) {
+           self.set_solvent_volume(sigma_A, py::detail::volume_points_from_arrays(x, y, z, volume));
+         },
+         py::arg("sigma_A"), py::arg("x"), py::arg("y"), py::arg("z"), py::arg("volume"),
+         "Add the medium as p + r*(1 - f), f the occupancy of each slice pixel by these points' volumes "
+         "(A^3; positions in the frame of the atoms given to the engine), smoothed by a Gaussian of width "
+         "sigma_A (A). sigma_A <= 0 keeps p + (p > 0 ? r/3 : r)")
+    .def("solvent_volume_sigma", &multem::Masker::solvent_volume_sigma)
+    .def("number_of_volume_points", [](const multem::Masker &self) { return self.volume_points().size(); })
     .def("compute", &pybind11::detail::Masker_compute)
     ;
 
@@ -1427,6 +1457,17 @@ PYBIND11_MODULE(multem_ext, m)
          "Weight each slice pixel by the fraction of the slice inside the region (0, the default, keeps "
          "the 0/1 midpoint test). Spheres and cuboids are exact for any n > 0; cylinders use n sub-slice samples")
     .def("partial_volume", &multem::MultiRegionMasker::partial_volume)
+    .def("set_solvent_volume",
+         [](multem::MultiRegionMasker &self, double sigma_A, py::array_t<double> x, py::array_t<double> y,
+            py::array_t<double> z, py::array_t<double> volume) {
+           self.set_solvent_volume(sigma_A, py::detail::volume_points_from_arrays(x, y, z, volume));
+         },
+         py::arg("sigma_A"), py::arg("x"), py::arg("y"), py::arg("z"), py::arg("volume"),
+         "Add the medium as p + r*(1 - f), f the occupancy of each slice pixel by these points' volumes "
+         "(A^3; positions in the frame of the atoms given to the engine), smoothed by a Gaussian of width "
+         "sigma_A (A). sigma_A <= 0 keeps p + (p > 0 ? r/3 : r)")
+    .def("solvent_volume_sigma", &multem::MultiRegionMasker::solvent_volume_sigma)
+    .def("number_of_volume_points", [](const multem::MultiRegionMasker &self) { return self.volume_points().size(); })
     .def("region", &multem::MultiRegionMasker::region)
     .def("xsize", &multem::MultiRegionMasker::xsize)
     .def("ysize", &multem::MultiRegionMasker::ysize)

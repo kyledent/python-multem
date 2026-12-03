@@ -1921,6 +1921,129 @@ namespace multem {
     };
 
     /**
+     * Solvent displacement by volume (Masker / MultiRegionMasker set_solvent_volume).
+     *
+     * The rule above keeps a third of the medium wherever the atomic potential is positive. A molecule
+     * displaces all of the medium in its own volume and none outside it, and the region where an atom's
+     * potential is positive extends to its cut-off, well beyond the molecule and further at coarse sampling,
+     * so a molecule's net contrast depended on the pixel size and could change sign. A threshold on the
+     * potential cannot fix that for protein and nucleic acid at once (their partial specific volumes differ),
+     * so each atom brings its own volume.
+     *
+     * Per slice [z_0, z_e): each point's volume v, weighted by the fraction of a Gaussian of width sigma in z
+     * that lies in the slice, is laid bilinearly on the masker's grid (pixel (i, j) at (i dx, j dy), periodic),
+     * smoothed laterally by the same Gaussian and divided by dx dy (z_e - z_0): the occupancy f. The medium is
+     * added as p + r * (1 - f), f not clipped, so the medium displaced is exactly the points' volume. The grid
+     * is the masks' layout, so f is shifted into the potential's layout the way the random field is.
+     */
+    template <typename T_r, typename T_c>
+    struct RealToComplexV {
+      DEVICE_CALLABLE
+      T_c operator()(const T_r x) const {
+        return T_c(x, 0);
+      }
+    };
+
+    template <typename T_c>
+    struct GaussianLowpassStandardOrderV {
+      std::size_t nx;
+      std::size_t ny;
+      double lx;
+      double ly;
+      double sigma;
+      double scale;
+
+      GaussianLowpassStandardOrderV(std::size_t nx_, std::size_t ny_, double lx_, double ly_, double sigma_,
+                                    double scale_)
+        : nx(nx_), ny(ny_), lx(lx_), ly(ly_), sigma(sigma_), scale(scale_) {}
+
+      DEVICE_CALLABLE
+      T_c operator()(const std::size_t index, const T_c &v) const {
+        // index = ix * ny + iy; the FFT's own (unshifted) order: frequency k for k <= n/2, else k - n
+        std::size_t i = index / ny;
+        std::size_t j = index - i * ny;
+        double ki = (i <= nx / 2) ? double(i) : double(i) - double(nx);
+        double kj = (j <= ny / 2) ? double(j) : double(j) - double(ny);
+        double qx = ki / lx;
+        double qy = kj / ly;
+        double g = scale * exp(-2.0 * M_PI * M_PI * sigma * sigma * (qx * qx + qy * qy));
+        return T_c(v.real() * g, v.imag() * g);
+      }
+    };
+
+    template <typename T>
+    struct AddFieldOutsideOccupancy {
+      // (field r, atomic potential p, occupancy f) -> p + r * (1 - f)
+      template <typename Tuple>
+      DEVICE_CALLABLE
+      T operator()(const Tuple &t) const {
+        return T(double(thrust::get<1>(t)) + double(thrust::get<0>(t)) * (1.0 - double(thrust::get<2>(t))));
+      }
+    };
+
+    /**
+     * V_0 <- V_0 + field * (1 - f), f the occupancy of the slice by the masker's volume points (see above).
+     * host, buf and occ are scratch.
+     */
+    template <typename T_r, typename T_c, typename FFTType, typename GridType, typename MaskerType,
+              typename TVr, typename TVc>
+    void add_field_outside_volume(FFTType *fft, const GridType &grid, std::size_t nx, std::size_t ny,
+                                  double dx, double dy, double z_0, double z_e, const MaskerType &masker,
+                                  TVr &field, TVr &V_0, std::vector<T_r> &host, TVc &buf, TVr &occ) {
+      const double sigma = masker.solvent_volume_sigma();
+      const double thickness = z_e - z_0;
+      MULTEM_ASSERT(fft != NULL && thickness > 0 && sigma > 0);
+      const std::size_t n = nx * ny;
+      MULTEM_ASSERT(V_0.size() == n && field.size() == n);
+      host.assign(n, T_r(0));
+      const auto &pts = masker.volume_points();      // sorted by z
+      const double reach = 4.0 * sigma;
+      auto first = std::lower_bound(pts.begin(), pts.end(), z_0 - reach,
+                                    [](const VolumePoint &p, double z) { return p.z < z; });
+      const double s2 = 1.0 / (std::sqrt(2.0) * sigma);
+      for (auto it = first; it != pts.end() && it->z < z_e + reach; ++it) {
+        double w = it->v * 0.5 * (std::erf((z_e - it->z) * s2) - std::erf((z_0 - it->z) * s2));
+        if (!(w > 0)) {
+          continue;
+        }
+        double fx = it->x / dx;
+        double fy = it->y / dy;
+        double i0f = std::floor(fx);
+        double j0f = std::floor(fy);
+        double ax = fx - i0f;
+        double ay = fy - j0f;
+        long long i0 = (long long)i0f;
+        long long j0 = (long long)j0f;
+        for (int di = 0; di < 2; ++di) {
+          long long ii = ((i0 + di) % (long long)nx + (long long)nx) % (long long)nx;
+          double wx = di ? ax : 1.0 - ax;
+          for (int dj = 0; dj < 2; ++dj) {
+            long long jj = ((j0 + dj) % (long long)ny + (long long)ny) % (long long)ny;
+            double wy = dj ? ay : 1.0 - ay;
+            host[(std::size_t)ii * ny + (std::size_t)jj] += T_r(w * wx * wy);
+          }
+        }
+      }
+      buf.resize(n);
+      occ.resize(n);
+      thrust::copy(host.begin(), host.end(), occ.begin());
+      thrust::transform(occ.begin(), occ.end(), buf.begin(), RealToComplexV<T_r, T_c>());
+      fft->forward(buf);
+      thrust::counting_iterator<std::size_t> indices(0);
+      thrust::transform(indices, indices + n, buf.begin(), buf.begin(),
+          GaussianLowpassStandardOrderV<T_c>(nx, ny, nx * dx, ny * dy, sigma,
+                                             1.0 / (double(n) * dx * dy * thickness)));
+      fft->inverse(buf);
+      mt::assign_real(buf, occ);
+      mt::fft2_shift(grid, occ);                      // the masks' layout -> the potential's
+      thrust::transform(
+          thrust::make_zip_iterator(thrust::make_tuple(field.begin(), V_0.begin(), occ.begin())),
+          thrust::make_zip_iterator(thrust::make_tuple(field.end(), V_0.end(), occ.end())),
+          V_0.begin(),
+          AddFieldOutsideOccupancy<T_r>());
+    }
+
+    /**
      * Compute an approximation of the ice potential in a slice by modelling as
      * a Gamma distribution with a certain power spectrum
      */
@@ -1954,6 +2077,9 @@ namespace multem {
       mt::Vector<T_r, DeviceType> fraction_;
       mt::FFT<T_r, DeviceType> *fft_2d_;
       Masker masker_;
+      std::vector<T_r> volume_host_;                  // scratch for the solvent volume
+      mt::Vector<T_c, DeviceType> volume_buf_;
+      mt::Vector<T_r, DeviceType> volume_occ_;
       
       /**
        * Initialise
@@ -2378,14 +2504,19 @@ namespace multem {
         // Shift the grid
         mt::fft2_shift(grid_2d_, random_field_);
 
-        // Add the random field to the potential map
-        thrust::transform(
-            random_field_.begin(), 
-            random_field_.end(),
-            V_0.begin(),
-            V_0.begin(), 
-            //AddRandomFieldAndPotential<FloatType>(mean*0.66));
-            AddRandomFieldAndPotential<FloatType>(1, 0.05));
+        // Add the random field to the potential map: displaced by the atoms' volume, or the original rule
+        if (masker_.solvent_volume()) {
+          add_field_outside_volume<T_r, T_c>(fft_2d_, grid_2d_, grid_2d_.nx, grid_2d_.ny, x_pixel_size_,
+              y_pixel_size_, z_0, z_e, masker_, random_field_, V_0, volume_host_, volume_buf_, volume_occ_);
+        } else {
+          thrust::transform(
+              random_field_.begin(), 
+              random_field_.end(),
+              V_0.begin(),
+              V_0.begin(), 
+              //AddRandomFieldAndPotential<FloatType>(mean*0.66));
+              AddRandomFieldAndPotential<FloatType>(1, 0.05));
+        }
       }
     };
 
@@ -2460,6 +2591,9 @@ namespace multem {
       mt::Vector<bool, DeviceType> scratch_mask_;  // for boolean SUBTRACT
       mt::Vector<T_r, DeviceType> scratch_fraction_;  // for partial-volume SUBTRACT
       mt::Vector<T_r, DeviceType> region_sum_;  // all regions' fields for this slice
+      std::vector<T_r> volume_host_;                  // scratch for the solvent volume
+      mt::Vector<T_c, DeviceType> volume_buf_;
+      mt::Vector<T_r, DeviceType> volume_occ_;
       std::vector<ColumnShape> columns_host_;  // each region's shape, for the interval composition
       mt::Vector<ColumnShape, DeviceType> columns_;  // the same, where the fractions are computed
       std::vector<std::size_t> key_order_;  // region indices by ascending key (the keyed draw's sum order)
@@ -2864,13 +2998,18 @@ namespace multem {
               thrust::plus<T_r>());
         }
 
-        // Add the regions to the potential
-        thrust::transform(
-            region_sum_.begin(),
-            region_sum_.end(),
-            V_0.begin(),
-            V_0.begin(),
-            AddRandomFieldAndPotential<FloatType>(1, 0.05));
+        // Add the regions to the potential: displaced by the atoms' volume, or the original rule
+        if (masker_.solvent_volume()) {
+          add_field_outside_volume<T_r, T_c>(fft_2d_, grid_2d_, grid_2d_.nx, grid_2d_.ny, x_pixel_size_,
+              y_pixel_size_, z_0, z_e, masker_, region_sum_, V_0, volume_host_, volume_buf_, volume_occ_);
+        } else {
+          thrust::transform(
+              region_sum_.begin(),
+              region_sum_.end(),
+              V_0.begin(),
+              V_0.begin(),
+              AddRandomFieldAndPotential<FloatType>(1, 0.05));
+        }
       }
     };
 
